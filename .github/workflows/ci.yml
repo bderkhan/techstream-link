@@ -1,0 +1,12 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift --version
+      - run: swift build -c release --product techstream-link
+      - run: swift test          # virtual car + FakeELM (real clone faults) + ELM327/ISO-TP tests, no hardware
+      - run: .build/release/techstream-link scan virtual
+      - run: .build/release/techstream-link scan virtual.faults

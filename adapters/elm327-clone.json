@@ -1,0 +1,28 @@
+{
+  "id": "elm327-clone",
+  "name": "ELM327 copy (v1.5 or v2.1)",
+  "transports": [
+    "serial",
+    "wifi",
+    "ble"
+  ],
+  "shownAs": [
+    "OBDII",
+    "OBD2"
+  ],
+  "service": "FFE0",
+  "setup": [],
+  "usd": null,
+  "reportedPerSecond": 4.7,
+  "testedHere": false,
+  "notes": [
+    "The version it reports means nothing.",
+    "Many refuse ATAL, so they cannot send long messages: scan and read only.",
+    "Wi-Fi copies are usually at 192.168.0.10:35000."
+  ],
+  "sources": [
+    "https://timyouard.wordpress.com/2015/09/02/disection-of-a-counterfeit-elm327-obdii-adapter-from-china/",
+    "https://forscan.org/forum/viewtopic.php?t=1575",
+    "https://pelican.clutch.engineering/handbook/obd/tested-scanners"
+  ]
+}

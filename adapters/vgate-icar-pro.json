@@ -1,0 +1,22 @@
+{
+  "id": "vgate-icar-pro",
+  "name": "Vgate iCar Pro BLE 4.0",
+  "transports": [
+    "ble"
+  ],
+  "shownAs": [
+    "IOS-Vlink"
+  ],
+  "service": "18F0",
+  "setup": [],
+  "usd": 34.99,
+  "reportedPerSecond": 34,
+  "testedHere": false,
+  "notes": [
+    "Fastest cheap adapter in others' tests."
+  ],
+  "sources": [
+    "https://pelican.clutch.engineering/handbook/obd/tested-scanners",
+    "https://buildforpeople.dev/docs/opencarmind/hardware/adapters.html"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "vlinker-mc-plus",
+  "name": "Vgate vLinker MC+",
+  "transports": [
+    "ble",
+    "serial"
+  ],
+  "shownAs": [
+    "vLinker MC"
+  ],
+  "service": "E7810A71-73AE-499D-8C15-FAA9AEF0C3F2",
+  "setup": [],
+  "usd": 68.99,
+  "reportedPerSecond": 34,
+  "testedHere": false,
+  "notes": [
+    "The maker claims the STN command set as well."
+  ],
+  "sources": [
+    "https://pelican.clutch.engineering/handbook/obd/tested-scanners",
+    "https://buildforpeople.dev/docs/opencarmind/hardware/adapters.html"
+  ]
+}

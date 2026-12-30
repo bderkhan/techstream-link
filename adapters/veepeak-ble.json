@@ -1,0 +1,25 @@
+{
+  "id": "veepeak-ble",
+  "name": "Veepeak OBDCheck BLE",
+  "transports": [
+    "ble"
+  ],
+  "shownAs": [
+    "VEEPEAK"
+  ],
+  "service": "FFF0",
+  "setup": [],
+  "usd": 31.98,
+  "reportedPerSecond": 17,
+  "testedHere": false,
+  "notes": [
+    "Others used it on a 2023 Toyota C-HR for gateway reads and a 34-byte write.",
+    "The adapter command for the extra byte (ATCEA) got no data there.",
+    "Passes a reply on only after its own wait."
+  ],
+  "sources": [
+    "https://github.com/roosht3/tpms-relearn/blob/main/docs/protocol.md",
+    "https://pelican.clutch.engineering/handbook/obd/tested-scanners",
+    "https://buildforpeople.dev/docs/opencarmind/hardware/adapters.html"
+  ]
+}

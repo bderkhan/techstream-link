@@ -1,0 +1,23 @@
+{
+  "id": "veepeak-ble-plus",
+  "name": "Veepeak OBDCheck BLE+",
+  "transports": [
+    "ble",
+    "serial"
+  ],
+  "shownAs": [
+    "VEEPEAK BLE+"
+  ],
+  "service": "FFF0",
+  "setup": [],
+  "usd": 41.99,
+  "reportedPerSecond": 17,
+  "testedHere": false,
+  "notes": [
+    "Its Bluetooth Classic side is meant for Android. Not checked on a Mac."
+  ],
+  "sources": [
+    "https://pelican.clutch.engineering/handbook/obd/tested-scanners",
+    "https://buildforpeople.dev/docs/opencarmind/hardware/adapters.html"
+  ]
+}

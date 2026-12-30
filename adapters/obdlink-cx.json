@@ -1,0 +1,23 @@
+{
+  "id": "obdlink-cx",
+  "name": "OBDLink CX",
+  "transports": [
+    "ble"
+  ],
+  "shownAs": [
+    "OBDLink CX"
+  ],
+  "service": "FFF0",
+  "setup": [],
+  "usd": 79.95,
+  "reportedPerSecond": 17,
+  "testedHere": false,
+  "notes": [
+    "Always encrypted. Pairing is open for 5 minutes after power-up.",
+    "No medium-speed CAN."
+  ],
+  "sources": [
+    "https://pelican.clutch.engineering/handbook/obd/tested-scanners",
+    "https://buildforpeople.dev/docs/opencarmind/hardware/adapters.html"
+  ]
+}

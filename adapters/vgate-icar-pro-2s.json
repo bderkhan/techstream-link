@@ -1,0 +1,22 @@
+{
+  "id": "vgate-icar-pro-2s",
+  "name": "Vgate iCar Pro 2S",
+  "transports": [
+    "ble"
+  ],
+  "shownAs": [
+    "vLink",
+    "V-LINK"
+  ],
+  "service": "18F0",
+  "setup": [],
+  "usd": 37.99,
+  "reportedPerSecond": 34,
+  "testedHere": false,
+  "notes": [
+    "Service and shown name assumed to match the older iCar Pro."
+  ],
+  "sources": [
+    "https://pelican.clutch.engineering/handbook/obd/tested-scanners"
+  ]
+}

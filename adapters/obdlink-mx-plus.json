@@ -1,0 +1,23 @@
+{
+  "id": "obdlink-mx-plus",
+  "name": "OBDLink MX+",
+  "transports": [
+    "serial"
+  ],
+  "shownAs": [
+    "OBDLink MX"
+  ],
+  "service": null,
+  "setup": [],
+  "usd": 139.95,
+  "reportedPerSecond": null,
+  "testedHere": false,
+  "notes": [
+    "Bluetooth Classic: pair it in System Settings first.",
+    "Handles messages up to 4 KB itself."
+  ],
+  "sources": [
+    "https://www.scantool.net/scantool/downloads/682/obdlink_frpm_f.pdf",
+    "https://mymekano.com/en/guides/obd2-adapter-comparison-2026/"
+  ]
+}
