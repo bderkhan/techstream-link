@@ -8,11 +8,14 @@ public struct LinkLimits: Equatable, Sendable {
     /// False when the adapter can only send messages that fit one CAN frame.
     public var splitsLongMessages: Bool
     public var extendedIDs: Bool
+    /// This connection is on the K-line.
     public var kLine: Bool
+    /// Never proven on a real car. Say so wherever its values are shown.
+    public var isExperimental: Bool
 
-    public init(longestSend: Int, longestReply: Int = 4095, splitsLongMessages: Bool = true, extendedIDs: Bool = false, kLine: Bool = false) {
+    public init(longestSend: Int, longestReply: Int = 4095, splitsLongMessages: Bool = true, extendedIDs: Bool = false, kLine: Bool = false, isExperimental: Bool = false) {
         self.longestSend = longestSend; self.longestReply = longestReply; self.splitsLongMessages = splitsLongMessages
-        self.extendedIDs = extendedIDs; self.kLine = kLine
+        self.extendedIDs = extendedIDs; self.kLine = kLine; self.isExperimental = isExperimental
     }
 
     public func longestSend(to ecu: ECUAddress) -> Int { splitsLongMessages || ecu.extra == nil ? longestSend : longestSend - 1 }
@@ -32,16 +35,23 @@ package enum Verdict: Equatable, Sendable {
         // How many bytes after the service come back unchanged. Session control is left out:
         // some Toyota ECUs answer 10 5F with 50 01, or with a bare 50.
         let echoed: Int
+        // Several data identifiers in one request: an ECU leaves out the ones it does not have.
+        if service == 0x22, request.count > 3, reply.count >= 3 {
+            return stride(from: 1, to: request.count - 1, by: 2).contains { request[$0] == reply[1] && request[$0 + 1] == reply[2] } ? .answer : .stray
+        }
         switch service {
         case 0x22, 0x2E, 0x2F: echoed = 2
         case 0x31: echoed = 3
-        case 0x01, 0x09, 0x19, 0x1A, 0x21, 0x3B: echoed = 1
+        case 0x01, 0x09, 0x19, 0x1A, 0x21, 0x3B, 0xA4: echoed = 1
         default: echoed = 0
         }
         let sent = request.dropFirst().prefix(echoed), back = reply.dropFirst().prefix(sent.count)
         return sent.elementsEqual(back) ? .answer : .stray
     }
 }
+
+/// Services that only read. They answer fast or say "still working"; anything else may act and gets longer.
+package func isRead(_ service: UInt8) -> Bool { [0x01, 0x03, 0x09, 0x13, 0x19, 0x1A, 0x21, 0x22, 0x3E, 0xA4].contains(service) }
 
 /// One kind of adapter, below queueing, state and reply rules. Calls never overlap, except `close`.
 /// Errors: `lost` when the adapter is gone; `noReply` when it is unclear what the ECU did.
@@ -71,6 +81,8 @@ public actor DiagnosticLink: Link {
     private var keeper: Task<Void, Never>?
     private var recent: [Duration] = []
     private let beat: Duration
+    private var stops: [ECUAddress: [UInt8]] = [:]
+    private var closer: Task<Void, Never>?
     /// Stops macOS from slowing the app down in the background, which would let ECU sessions lapse.
     private var activity: (any NSObjectProtocol)?
 
@@ -119,7 +131,33 @@ public actor DiagnosticLink: Link {
         }
     }
 
+    public func stopOnClose(_ stop: [UInt8]?, to ecu: ECUAddress) { if state == .open || stop == nil { stops[ecu] = stop } }
+
+    /// Stops running tests first, which takes one short exchange each. After 4 s it closes anyway;
+    /// an ECU left alone ends its test by its own session timeout.
     public func close() async {
+        if let closer { return await closer.value }
+        if state == .open, !stops.isEmpty {
+            let task = Task { await stopTests() }
+            closer = task
+            await task.value
+            closer = nil
+        }
+        await shut()
+    }
+    private func stopTests() async {
+        stopKeeping()
+        let limit = Task { [channel] in try await Task.sleep(for: .seconds(4)); await channel.close() }
+        for (ecu, stop) in stops {
+            for message in [stop, [0x10, 0x01]] {
+                _ = try? await turn(timed: false, whileClosing: true) { [channel] _ in try await channel.exchange(message, with: ecu, timing: LinkTiming()) }
+            }
+        }
+        limit.cancel()
+    }
+
+    private func shut() async {
+        stops = [:]
         stopKeeping()
         relax()
         if case .lost = state {} else { move(to: .closed) }
@@ -129,6 +167,7 @@ public actor DiagnosticLink: Link {
     /// Final: the ECUs have forgotten their session, so a new connection has to start over.
     private func lose(_ why: String) async {
         guard state == .open else { return }
+        stops = [:]
         stopKeeping()
         relax()
         move(to: .lost(why))
@@ -159,11 +198,11 @@ public actor DiagnosticLink: Link {
 
     /// Waits for its place, then runs to the end even if the caller is cancelled:
     /// a message that is already on its way may act, and its answer must not reach the next request.
-    private func turn<T: Sendable>(timed: Bool = true, _ work: @escaping @Sendable (LinkLimits) async throws -> T) async throws -> T {
+    private func turn<T: Sendable>(timed: Bool = true, whileClosing: Bool = false, _ work: @escaping @Sendable (LinkLimits) async throws -> T) async throws -> T {
         try await enter()
         defer { leave() }
         switch state {
-        case .open: break
+        case .open: if closer != nil, !whileClosing { throw LinkError.notOpen }
         case .lost(let why): throw LinkError.lost(why)
         default: throw LinkError.notOpen
         }

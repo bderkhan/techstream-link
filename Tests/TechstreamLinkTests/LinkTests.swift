@@ -3,34 +3,34 @@ import XCTest
 import LinkTestKit
 import TechstreamLink
 
-private let engine = ECUAddress(request: 0x700, response: 0x708)
-private let brakes = ECUAddress(request: 0x7B0, response: 0x7B8)
-private let climate = ECUAddress(request: 0x7C4, response: 0x7CC)
-private let mainBody = ECUAddress(request: 0x750, response: 0x758, extra: 0x40)
-private let tires = ECUAddress(request: 0x750, response: 0x758, extra: 0x2A)
-private let hsCAN = LinkBus.can(bitrate: 500_000, extendedIDs: false)
+let engine = ECUAddress(request: 0x700, response: 0x708)
+let brakes = ECUAddress(request: 0x7B0, response: 0x7B8)
+let climate = ECUAddress(request: 0x7C4, response: 0x7CC)
+let mainBody = ECUAddress(request: 0x750, response: 0x758, extra: 0x40)
+let tires = ECUAddress(request: 0x750, response: 0x758, extra: 0x2A)
+let hsCAN = LinkBus.can(bitrate: 500_000, extendedIDs: false)
 
-private extension Link {
+extension Link {
     func ask(_ hex: String, _ ecu: ECUAddress, _ timing: LinkTiming = LinkTiming()) async throws -> String {
         hexText(try await request(hexBytes(hex)!, to: ecu, timing: timing))
     }
 }
 
-private func expect(_ expected: LinkError, line: UInt = #line, _ body: () async throws -> Void) async {
+@MainActor func expect(_ expected: LinkError, line: UInt = #line, _ body: @MainActor () async throws -> Void) async {
     do { try await body(); XCTFail("expected \(expected)", line: line) }
     catch { XCTAssertEqual(error as? LinkError, expected, line: line) }
 }
 
-/// Every way to reach the virtual car: directly, and through each pretend adapter.
-
-
-private func eachLink(longOnly: Bool = false, faults: [String: VirtualCar.Fault] = [:], block: Int = 0,
-                      _ body: (String, DiagnosticLink, VirtualCar) async throws -> Void) async throws {
-    let car = VirtualCar(faults: faults)
-    let link = DiagnosticLink(VirtualChannel(car))
-    try await link.open(hsCAN)
-    do { try await body("virtual", link, car) } catch { XCTFail("virtual: \(error)") }
-    await link.close()
+/// Every way to reach the virtual car: directly, through a pretend CAN cable, and through each pretend ELM327.
+@MainActor func eachLink(longOnly: Bool = false, faults: [String: VirtualCar.Fault] = [:], block: Int = 0,
+                      _ body: @MainActor (String, DiagnosticLink, VirtualCar) async throws -> Void) async throws {
+    for name in ["virtual", "raw CAN"] {
+        let car = VirtualCar(faults: faults)
+        let link = DiagnosticLink(name == "virtual" ? VirtualChannel(car) : CANChannel(FakeCANPort(car: car, block: block), kind: J2534Driver().kind))
+        try await link.open(hsCAN)
+        do { try await body(name, link, car) } catch { XCTFail("\(name): \(error)") }
+        await link.close()
+    }
     for (name, model) in FakeELM.Model.all where !(longOnly && model.refuses.contains("ATAL")) {
         let car = VirtualCar(faults: faults), adapter = FakeELM(model, car: car, block: block)
         let link = DiagnosticLink(ELM327Channel([{ adapter }]))
@@ -40,6 +40,7 @@ private func eachLink(longOnly: Bool = false, faults: [String: VirtualCar.Fault]
     }
 }
 
+@MainActor
 final class SplittingTests: XCTestCase {
     /// Frames others recorded from a Toyota's tire pressure ECU (racechrono.com/forum/d/2178-2178).
     func testRecordedToyotaReply() throws {
@@ -74,6 +75,7 @@ final class SplittingTests: XCTestCase {
     }
 }
 
+@MainActor
 final class LinkTests: XCTestCase {
     func testReadsAndRefusals() async throws {
         try await eachLink { name, link, _ in
@@ -174,7 +176,7 @@ final class LinkTests: XCTestCase {
     }
 
     func testBroadcast() async throws {
-        let expected = CarProfile.standard.ecus.filter(\.functional).map(\.response).sorted()
+        let expected = CarProfile.standard.ecus.filter(\.functional).compactMap(\.response).sorted()
         try await eachLink { name, link, _ in
             let answers = try await link.broadcast([0x3E, 0x00], to: 0x7DF, window: .milliseconds(600))
             XCTAssertEqual(answers.map(\.source), expected, name)
@@ -233,6 +235,7 @@ final class LinkTests: XCTestCase {
     }
 }
 
+@MainActor
 final class ConnectionTests: XCTestCase {
     func testSessionKeptThenDropped() async throws {
         for useAdapter in [false, true] {
@@ -348,7 +351,7 @@ final class ConnectionTests: XCTestCase {
         let wifi = WiFiELMDriver(addresses: ["10.0.0.1:35000"])
         XCTAssertEqual(try wifi.link(to: LinkPort(kind: wifi.kind, id: "10.0.0.1:35000", name: "")).kind, wifi.kind)
         XCTAssertFalse(wifi.kind.isSimulated)
-        for await ports in driver.ports() { XCTAssertEqual(ports.map(\.id), ["virtual", "virtual.faults"]); break }
+        for await ports in driver.ports() { XCTAssertEqual(ports.prefix(3).map(\.id), ["virtual", "virtual.faults", "virtual.big"]); break }
         // What is written survives a reconnect, so the app can read it back.
         for step in 0..<2 {
             let link = try driver.link(to: VirtualCarDriver.car)
@@ -361,6 +364,7 @@ final class ConnectionTests: XCTestCase {
     }
 }
 
+@MainActor
 final class AdapterTests: XCTestCase {
     func testList() {
         XCTAssertGreaterThanOrEqual(AdapterInfo.all.count, 4)
@@ -376,7 +380,7 @@ final class AdapterTests: XCTestCase {
         let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).filter { $0.pathExtension == "jsonl" }
         XCTAssertFalse(files.isEmpty)
         for file in files {
-            let wire = try ReplayWire(file), link = DiagnosticLink(ELM327Channel([{ wire }]))
+            let wire = try ReplayWire(file), link = DiagnosticLink(ELM327Channel([{ wire }], setup: wire.setup))
             try await link.open(hsCAN)
             try await standardDrive(link)
             await link.close()

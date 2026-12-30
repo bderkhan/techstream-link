@@ -8,7 +8,7 @@ package protocol LinkWire: Sendable {
     func close() async
 }
 
-/// Any adapter that speaks the ELM327 text commands, over CAN with 11-bit addresses.
+/// Any adapter that speaks the ELM327 text commands, over CAN with 11-bit addresses or, experimentally, the K-line.
 ///
 /// Cheap copies differ most in how they handle long messages, so the adapter only moves single CAN frames
 /// (CAF0, CFC0) and the splitting, joining and flow control happen here. A 2023 Toyota with a Veepeak BLE
@@ -23,13 +23,14 @@ package actor ELM327Channel: LinkChannel {
 
     /// An ECU's first reply can take over 200 ms on a real Toyota, whatever its published limit.
     /// Finished replies end the wait early, so only silence costs this much.
-    private static let shortest = Duration.milliseconds(400)
+    package static let shortest = Duration.milliseconds(400)
     /// The adapter's own upper limit is 255 x 4 ms.
     private static let longest = Duration.milliseconds(1020)
 
     package let kind: LinkKind
     private let wires: [@Sendable () -> any LinkWire]
     private let extraSetup: [String]
+    private let tuning: Tuning
     private var wire: (any LinkWire)?
     private var reader: Task<Void, Never>?
     private var onLost: @Sendable (String) -> Void = { _ in }
@@ -40,30 +41,44 @@ package actor ELM327Channel: LinkChannel {
     private var tickets = 0
     private var connection = 0
 
+    /// Settings to try out on a real adapter (docs/day-one.md). The defaults are the safe ones.
+    package struct Tuning: Sendable {
+        /// Wait for the first reply to a read. Shorter is faster on adapters that hold replies back, until replies go missing.
+        package var readWait: Duration
+        /// Asks the adapter to return right after one reply, with a 1 behind the frame.
+        package var oneReply: Bool
+        package init(readWait: Duration = ELM327Channel.shortest, oneReply: Bool = false) { self.readWait = readWait; self.oneReply = oneReply }
+    }
+
     // What the adapter is set to, to skip repeated commands.
     private var ready = false
     private var target: UInt32?
     private var waitTicks = 0
     private var long = true
     private var hostFlow = true
+    /// Set while connected to the K-line.
+    private var kLine: KLineStart?
+    private var lastHeard = ContinuousClock.now
 
     /// Each wire is tried in turn until an adapter answers, for serial ports of unknown speed.
-    package init(_ wires: [@Sendable () -> any LinkWire], kind: LinkKind = LinkKind(id: "elm327", name: "ELM327"), setup: [String] = []) {
-        self.wires = wires; self.kind = kind; extraSetup = setup
+    package init(_ wires: [@Sendable () -> any LinkWire], kind: LinkKind = LinkKind(id: "elm327", name: "ELM327"), setup: [String] = [], tuning: Tuning = Tuning()) {
+        self.wires = wires; self.kind = kind; extraSetup = setup; self.tuning = tuning
     }
 
     // MARK: Opening
 
     package func open(_ bus: LinkBus, lost: @escaping @Sendable (String) -> Void) async throws -> (name: String, limits: LinkLimits) {
-        guard bus == .can(bitrate: 500_000, extendedIDs: false) else {
-            throw LinkError.unsupported("ELM327 adapters are only supported on 500 kbit/s CAN with 11-bit addresses so far.")
+        switch bus {
+        case .can(bitrate: 500_000, extendedIDs: false), .kLine(baud: 9600, _), .kLine(baud: 10400, _): break
+        case .kLine: throw LinkError.unsupported("ELM327 adapters only run the K-line at 9600 or 10400 baud.")
+        default: throw LinkError.unsupported("ELM327 adapters are only supported on 500 kbit/s CAN with 11-bit addresses so far.")
         }
         onLost = lost
         var problem: Error = LinkError.lost("No adapter answered.")
         for make in wires {
             do {
                 try await connect(make())
-                return try await setUp()
+                return try await setUp(bus)
             } catch {
                 problem = error
                 await close()
@@ -85,7 +100,7 @@ package actor ELM327Channel: LinkChannel {
         }
     }
 
-    private func setUp() async throws -> (name: String, limits: LinkLimits) {
+    private func setUp(_ bus: LinkBus) async throws -> (name: String, limits: LinkLimits) {
         // The first reset can be swallowed by whatever the adapter was doing.
         var banner = try await command("ATZ", patience: .seconds(3), orNothing: true)
         if !banner.contains(where: { $0.contains("ELM") }) { banner = try await command("ATZ", patience: .seconds(3), orNothing: true) }
@@ -93,6 +108,8 @@ package actor ELM327Channel: LinkChannel {
         _ = try await set("ATE0")
         _ = try await set("ATL0")
         _ = try await set("ATS0")
+        if case .kLine(let baud, let start) = bus { return try await setUpKLine(baud, start, banner) }
+        kLine = nil
         for (text, purpose) in [("ATSP6", "use this car's CAN bus"), ("ATH1", "show which ECU answers"), ("ATCAF0", "send raw frames")] {
             guard try await set(text) else { throw LinkError.unsupported("This adapter cannot \(purpose) (it refuses \(text)).") }
         }
@@ -102,12 +119,15 @@ package actor ELM327Channel: LinkChannel {
         _ = try await set("ATR1")
         for text in extraSetup { _ = try await set(text) }
 
-        let claimed = banner.first { $0.contains("ELM") } ?? "ELM327"
-        let chip = try await command("STI").first { $0.hasPrefix("STN") }
+        let name = try await identify(banner)
         ready = true
         // Without ATAL a frame holds 7 bytes: no first frame fits, and one byte goes to the length.
         let limits = LinkLimits(longestSend: long ? ISOTP.longest : 6, splitsLongMessages: long)
-        return (chip.map { "\($0) (\(claimed))" } ?? claimed, limits)
+        return (name, limits)
+    }
+    private func identify(_ banner: [String]) async throws -> String {
+        let claimed = banner.first { $0.contains("ELM") } ?? "ELM327"
+        return try await command("STI").first { $0.hasPrefix("STN") }.map { "\($0) (\(claimed))" } ?? claimed
     }
 
     package func close() async {
@@ -123,18 +143,19 @@ package actor ELM327Channel: LinkChannel {
     // MARK: Messages
 
     package func exchange(_ payload: [UInt8], with ecu: ECUAddress, timing: LinkTiming) async throws -> [UInt8] {
-        guard let response = ecu.response else { throw LinkError.unsupported("This ECU is on the K-line, which is not supported yet.") }
+        if kLine != nil { return try await exchangeOnKLine(payload, ecu, timing) }
+        guard let response = ecu.response else { throw LinkError.unsupported("This ECU is on the K-line. Connect to the K-line to reach it.") }
         try await aim(at: ecu.request, hearing: response)
         // Reads answer fast or say "still working". Anything that acts gets the longest wait the adapter has.
-        let isRead = [0x01, 0x03, 0x09, 0x13, 0x19, 0x1A, 0x21, 0x22, 0x3E].contains(payload[0])
-        let wait = min(Self.longest, max(timing.reply, isRead ? Self.shortest : Self.longest))
+        let onlyReads = isRead(payload[0])
+        let wait = min(Self.longest, max(timing.reply, onlyReads ? tuning.readWait : Self.longest))
         let frames = ISOTP.frames(payload, extra: ecu.extra)
         // Some adapters pass a reply on only after their whole wait. In the middle of a long message
         // that must stay well under a second, or the ECU gives up.
         try await setWait(frames.count > 1 ? Self.shortest : wait)
 
         var ear = Ear(request: payload, response: response, extra: ecu.extra, stopAtFirst: hostFlow)
-        try await run(text(frames[0])) { ear.hear($0) }
+        try await run(text(frames[0]) + (tuning.oneReply && onlyReads && frames.count == 1 ? "1" : "")) { ear.hear($0) }
         var at = 1
         while at < frames.count, ear.answer == nil {
             guard let flow = ear.takeFlow() else { throw LinkError.noReply }
@@ -173,6 +194,7 @@ package actor ELM327Channel: LinkChannel {
     }
 
     package func broadcast(_ payload: [UInt8], to functional: UInt32, window: Duration) async throws -> [LinkReply] {
+        if kLine != nil { throw LinkError.unsupported("Messages to every ECU are not supported on the K-line.") }
         target = nil
         guard try await set(String(format: "ATSH%03X", functional)), try await set("ATCF700"), try await set("ATCM700") else {
             throw LinkError.unsupported("This adapter cannot listen to several ECUs at once.")
@@ -195,62 +217,83 @@ package actor ELM327Channel: LinkChannel {
     }
 
     package func tell(_ payload: [UInt8], to ecu: ECUAddress) async throws {
+        // Old ECUs answer 3E 00; 3E 80 came later.
+        if kLine != nil { return _ = try? await exchangeOnKLine([payload[0], 0x00], ecu, LinkTiming()) }
         guard let response = ecu.response else { return }
         try await aim(at: ecu.request, hearing: response)
         try await run(text(ISOTP.frames(payload, extra: ecu.extra)[0]), until: .now + .milliseconds(30)) { _ in false }
     }
 
-    /// Sorts what one ECU sends into flow control, "still working" and the answer.
-    private struct Ear {
-        let request: [UInt8], response: UInt32, extra: UInt8?
-        /// The adapter leaves flow control to us, so a long reply's first frame needs a go-ahead.
-        let stopAtFirst: Bool
-        var answer: [UInt8]?
-        var sending = true
-        var owesFlow = false, broken = false, expects = 0
-        var pendingSince: ContinuousClock.Instant?
-        private var flow: (status: Int, block: Int, gap: UInt8)?
-        private var parts: ISOTP.Assembler?
+    private func text(_ frame: [UInt8]) -> String { hexText(long ? frame : Array(frame.prefix(7))) }
 
-        init(request: [UInt8], response: UInt32, extra: UInt8?, stopAtFirst: Bool) {
-            self.request = request; self.response = response; self.extra = extra; self.stopAtFirst = stopAtFirst
-        }
-        mutating func takeFlow() -> (status: Int, block: Int, gap: UInt8)? { defer { flow = nil }; return flow }
+    // MARK: K-line, experimental
 
-        /// True when there is no reason to listen any longer.
-        @discardableResult
-        mutating func hear(_ frame: (id: UInt32, data: [UInt8])) -> Bool {
-            guard frame.id == response, let part = ISOTP.parse(frame.data, extra: extra) else { return false }
-            switch part {
-            case .single(let bytes): return judge(bytes)
-            case .first(let total, let bytes):
-                parts = ISOTP.Assembler(total: total, bytes)
-                expects = total
-                owesFlow = true
-                return stopAtFirst
-            case .next(let number, let bytes):
-                owesFlow = false
-                switch parts?.add(number, bytes) {
-                case .whole(let message): parts = nil; return judge(message)
-                case .broken: broken = true; return true
-                case .more, nil: return false
-                }
-            case .flow(let status, let block, let gap):
-                guard sending else { return false }
-                flow = (status, block, gap)
-                return true
-            }
+    /// The most an ELM327 sends in one K-line message.
+    package static let longestOnKLine = 7
+
+    /// From the ELM327 data sheet: protocols 3, 4 and 5, pages 34 to 40. The start and the header are the usual KWP2000 ones;
+    /// the data names neither.
+    private func setUpKLine(_ baud: Int, _ start: KLineStart, _ banner: [String]) async throws -> (name: String, limits: LinkLimits) {
+        let number = switch start { case .fast: "ATSP5"; case .slow: "ATSP4"; case .slow9141: "ATSP3" }
+        for text in [number, "ATH1", baud == 9600 ? "ATIB96" : "ATIB10"] {
+            guard try await set(text) else { throw LinkError.unsupported("This adapter cannot use this K-line (it refuses \(text)).") }
         }
-        private mutating func judge(_ message: [UInt8]) -> Bool {
-            switch Verdict.on(message, to: request) {
-            case .answer: answer = message; return true
+        // Old ECUs answer the 5 baud start with other bytes than the law asks for.
+        if start != .fast { _ = try await set("ATKW0") }
+        _ = try await set("ATAL")
+        _ = try await set("ATAT0")
+        let name = try await identify(banner)
+        kLine = start
+        ready = true
+        return (name + ", K-line (experimental)", LinkLimits(longestSend: Self.longestOnKLine, longestReply: 255, splitsLongMessages: false, kLine: true, isExperimental: true))
+    }
+
+    /// Each ECU is woken by itself. After 4 s of silence it may have gone back to sleep, so it is woken again.
+    /// The adapter's own keep-alive is off: it would go on when this app is gone.
+    private func wake(_ ecu: ECUAddress, _ start: KLineStart) async throws {
+        guard target != ecu.request || ContinuousClock.now - lastHeard > .seconds(4) else { return }
+        target = nil
+        _ = try await set("ATPC")
+        let head = start == .slow9141 ? "68" : "80"
+        guard try await set(String(format: "ATSH\(head)%02XF1", ecu.request)) else { throw LinkError.unsupported("This adapter cannot address single ECUs (it refuses ATSH).") }
+        if start != .fast, try await !set(String(format: "ATIIA%02X", ecu.request)) { throw LinkError.unsupported("This adapter cannot wake single ECUs (it refuses ATIIA).") }
+        guard try await command(start == .fast ? "ATFI" : "ATSI", patience: .seconds(8)).contains(where: { $0.hasSuffix("OK") }) else { throw LinkError.noReply }
+        _ = try await set("ATSW00")
+        target = ecu.request
+        lastHeard = .now
+    }
+
+    private func exchangeOnKLine(_ payload: [UInt8], _ ecu: ECUAddress, _ timing: LinkTiming) async throws -> [UInt8] {
+        guard let kLine, ecu.response == nil, ecu.request <= 0xFF else { throw LinkError.unsupported("This ECU is not on the K-line.") }
+        try await wake(ecu, kLine)
+        try await setWait(Self.longest)
+        var answer: [UInt8]?, pendingSince: ContinuousClock.Instant?
+        func hear(_ message: (id: UInt32, data: [UInt8])) -> Bool {
+            guard message.id == ecu.request else { return false }
+            switch Verdict.on(message.data, to: payload) {
+            case .answer: answer = message.data; return true
             case .pending: pendingSince = .now; return false
             case .stray: return false
             }
         }
+        try await run(hexText(payload), hear: hear)
+        while answer == nil, let since = pendingSince, ContinuousClock.now < since + timing.pending {
+            try await run("ATMA", until: since + timing.pending, hear: hear)
+            if pendingSince == since { break }
+        }
+        lastHeard = .now
+        guard let answer else { target = nil; throw LinkError.noReply }
+        return answer
     }
 
-    private func text(_ frame: [UInt8]) -> String { hexText(long ? frame : Array(frame.prefix(7))) }
+    /// "84F140C1E98F.." is format and length, receiver, sender, message, checksum. "48 6B .." is ISO 9141-2, without a length.
+    package static func kLineMessage(_ line: String) -> (id: UInt32, data: [UInt8])? {
+        guard let bytes = hexBytes(line), bytes.count >= 5, bytes.dropLast().reduce(0, &+) == bytes.last else { return nil }
+        if bytes[0] == 0x48 { return (UInt32(bytes[2]), Array(bytes[3..<(bytes.count - 1)])) }
+        let short = Int(bytes[0] & 0x3F), head = short == 0 ? 4 : 3, count = short == 0 ? Int(bytes[3]) : short
+        guard bytes[0] & 0x80 != 0, bytes[1] == 0xF1, count > 0, bytes.count == head + count + 1 else { return nil }
+        return (UInt32(bytes[2]), Array(bytes[head..<(head + count)]))
+    }
 
     // MARK: Commands
 
@@ -309,8 +352,8 @@ package actor ELM327Channel: LinkChannel {
             case .gone: throw closedError
             case .line(let line):
                 if !stopping { silence = latest() }
-                if line == text || line == "NO DATA" || line == "STOPPED" { continue }
-                if let frame = Self.frame(line) {
+                if line == text || line == "NO DATA" || line == "STOPPED" || line.hasPrefix("BUS INIT") && line.hasSuffix("OK") { continue }
+                if let frame = kLine == nil ? Self.frame(line) : Self.kLineMessage(line) {
                     // Frames held back by the adapter can still arrive after `until` ended the wait.
                     if !heardEnough, hear(frame) {
                         heardEnough = true

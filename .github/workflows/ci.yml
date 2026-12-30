@@ -7,6 +7,10 @@ jobs:
       - uses: actions/checkout@v4
       - run: swift --version
       - run: swift build -c release --product techstream-link
-      - run: swift test          # virtual car + FakeELM (real clone faults) + ELM327/ISO-TP tests, no hardware
-      - run: .build/release/techstream-link scan virtual
-      - run: .build/release/techstream-link scan virtual.faults
+      - run: swift test          # virtual cars + FakeELM + ELM327/ISO-TP + J2534 fake cable, no hardware
+      - run: |
+          set -e
+          .build/release/techstream-link scan virtual
+          .build/release/techstream-link scan virtual.faults
+          .build/release/techstream-link scan virtual.big
+          for f in captures/*.jsonl; do echo "replay $f"; .build/release/techstream-link replay "$f"; done

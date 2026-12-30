@@ -75,5 +75,55 @@ package enum ISOTP {
     private static func pad(_ bytes: [UInt8]) -> [UInt8] { bytes + Array(repeating: 0, count: max(0, 8 - bytes.count)) }
 }
 
+/// Sorts what one ECU sends into flow control, "still working" and the answer.
+package struct Ear: Sendable {
+    let request: [UInt8], response: UInt32, extra: UInt8?
+    /// Flow control is up to us, so a long reply's first frame needs a go-ahead.
+    let stopAtFirst: Bool
+    var answer: [UInt8]?
+    var sending = true
+    var owesFlow = false, broken = false, expects = 0
+    var pendingSince: ContinuousClock.Instant?
+    private var flow: (status: Int, block: Int, gap: UInt8)?
+    private var parts: ISOTP.Assembler?
+
+    init(request: [UInt8], response: UInt32, extra: UInt8?, stopAtFirst: Bool) {
+        self.request = request; self.response = response; self.extra = extra; self.stopAtFirst = stopAtFirst
+    }
+    mutating func takeFlow() -> (status: Int, block: Int, gap: UInt8)? { defer { flow = nil }; return flow }
+
+    /// True when there is no reason to listen any longer.
+    @discardableResult
+    mutating func hear(_ frame: (id: UInt32, data: [UInt8])) -> Bool {
+        guard frame.id == response, let part = ISOTP.parse(frame.data, extra: extra) else { return false }
+        switch part {
+        case .single(let bytes): return judge(bytes)
+        case .first(let total, let bytes):
+            parts = ISOTP.Assembler(total: total, bytes)
+            expects = total
+            owesFlow = true
+            return stopAtFirst
+        case .next(let number, let bytes):
+            owesFlow = false
+            switch parts?.add(number, bytes) {
+            case .whole(let message): parts = nil; return judge(message)
+            case .broken: broken = true; return true
+            case .more, nil: return false
+            }
+        case .flow(let status, let block, let gap):
+            guard sending else { return false }
+            flow = (status, block, gap)
+            return true
+        }
+    }
+    private mutating func judge(_ message: [UInt8]) -> Bool {
+        switch Verdict.on(message, to: request) {
+        case .answer: answer = message; return true
+        case .pending: pendingSince = .now; return false
+        case .stray: return false
+        }
+    }
+}
+
 /// Sleeps without the slack macOS adds to save power, which can be longer than a whole CAN exchange.
 package func nap(_ time: Duration) async throws { try await Task.sleep(for: time, tolerance: .zero) }

@@ -12,20 +12,21 @@ Needs a Mac with macOS 14 or later beside the car, ignition on, and the comma de
 | it connects but stays silent | the wrong service was picked: expected `FFF0`, write `FFF2`, notify `FFF1` |
 | `ATAL` is refused | it is not the expected adapter: reads only, no long writes |
 
+Then `doctor ble:NAME`. It reads several data IDs in one long request, which changes nothing. Even a refusal proves that long messages arrive. **If "long message" does not say "works", do not write with this adapter.**
+
 ## 2. Record
-`record ble:NAME first.jsonl "Veepeak, car, year, date"` before changing any setting. This is the baseline.
+`record ble:NAME first.jsonl "Veepeak, car, year, date"` before changing any setting. This is the baseline. The VIN is hidden.
 Then `scan ble:NAME ecu_comm.json`.
 
 ## 3. Find the speed
-Same read, `22 1F0C` to 700, 200 times per setting. If 700 does not answer, use `01 0C` to 7E0. Change one thing at a time.
+`live ble:NAME 700 1F0C` reads for 10 s and shows reads per second and losses. Run it until 200 reads are done, with one more setting each time. Change one thing at a time.
 
 | Order | Setting | Now | Try | Question |
 |---|---|---|---|---|
 | 1 | none | `ATST64` (400 ms) | | Does each reply take about 400 ms? Then the adapter holds replies back. |
-| 2 | wait | `ATST64` | `32`, `19`, `0C` | Where do replies start to go missing? |
-| 3 | reply count | none | a `1` after the frame | Does it return right after one reply? Would remove the wait altogether. |
-| 4 | adaptive wait | `ATAT0` | `ATAT1` | Faster without losses? |
-| 5 | flow control | `ATCFC0`, ours | `ATCFC1` | Only for direct ECUs, only if long reads are slow. |
+| 2 | wait | `ATST64` | `--wait 200`, `100`, `76` (the shortest) | Where do replies start to go missing? |
+| 3 | reply count | none | `--one` | Does it return right after one reply? Would remove the wait altogether. |
+| 4 | adaptive wait | `ATAT0` | `--setup ATAT1` | Faster without losses? |
 
 **Rule:** keep the fastest setting that loses none of 200 replies on an engine, a gateway and a brake read.
 A read that gets nothing at a short wait may be asked once more at 400 ms. Writes keep the long wait and are never sent again.
@@ -33,7 +34,7 @@ A read that gets nothing at a short wait may be asked once more at 400 ms. Write
 Not worth trying: `ATCAF1` with `ATCEA`. Others got no data from this adapter with it, and the extra byte needs `ATCAF0`.
 
 ## 4. Save
-The chosen setting goes into `adapters/veepeak-ble.json` (`setup`), the measured speed into the support matrix, the recording into `captures/`. Remove the VIN first.
+Extra commands such as `ATAT1` go into `adapters/veepeak-ble.json` (`setup`). A shorter wait or `--one` still needs a field there; add it once a value is proven. The measured speed goes into the support matrix, the recording into `captures/`.
 
 ## 5. First write
-Only with Bder there, parked. One Main Body option that is easy to see and undo: read, write, read back, put back, read back.
+Only with Bder there, parked. One Main Body option that is easy to see and undo. `customize ble:NAME 750+40 DID FIRSTBIT LASTBIT VALUE` shows the change; with `--write` it also makes it and reads it back. Then put the old value back the same way.

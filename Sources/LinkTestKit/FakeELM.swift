@@ -33,6 +33,7 @@ package actor FakeELM: LinkWire {
 
     private let model: Model
     private let bus: CarBus
+    private let car: VirtualCar
     private var output: AsyncStream<[UInt8]>.Continuation?
     private var input: [UInt8] = []
     private var main: Task<Void, Never>?
@@ -40,10 +41,12 @@ package actor FakeELM: LinkWire {
     private var echo = true, spaces = true, headers = false, formatting = true, long = false, autoFlow = true
     private var header: UInt32 = 0x7DF, filter: UInt32 = 0x7E8, mask: UInt32 = 0x7F8, wait = Duration.milliseconds(200)
     private var framesSent = 0
+    // K-line: protocol 3, 4 or 5, else CAN.
+    private var bitProtocol = 6, baud = 10400, startAddress: UInt32 = 0x33, kHeader: [UInt8] = [0xC1, 0x33, 0xF1], isAwake = false
     /// Commands received, for tests. A lone carriage return shows as the command it repeats.
     package private(set) var commands: [String] = []
 
-    package init(_ model: Model, car: VirtualCar, block: Int = 0) { self.model = model; bus = CarBus(car, block: block) }
+    package init(_ model: Model, car: VirtualCar, block: Int = 0) { self.model = model; self.car = car; bus = CarBus(car, block: block) }
 
     package func open() -> AsyncStream<[UInt8]> {
         let (stream, continuation) = AsyncStream.makeStream(of: [UInt8].self)
@@ -77,7 +80,14 @@ package actor FakeELM: LinkWire {
         commands.append(text)
         if echo { await say(typed + "\r") }
         if text.hasPrefix("AT") || text.hasPrefix("ST") {
-            if text == "ATMA" { await listen(for: nil) } else { await say(command(text) + "\r\r>") }
+            if text == "ATMA" { await listen(for: nil) }
+            else if text == "ATFI" || text == "ATSI" { await say(await wake(slow: text == "ATSI") + "\r\r>") }
+            else { await say(command(text) + "\r\r>") }
+        } else if bitProtocol < 6 {
+            if let bytes = hexBytes(text), (1...7).contains(bytes.count) { await sendOnKLine(bytes) } else { await say("?\r\r>") }
+        } else if text.count % 2 == 1, text.count > 2, let count = text.last?.hexDigitValue, let bytes = hexBytes(String(text.dropLast())), bytes.count <= (long ? 8 : 7) {
+            // A single digit behind the data: how many replies to wait for.
+            await send(bytes, replies: count)
         } else if let bytes = hexBytes(text), !bytes.isEmpty, bytes.count <= (long ? 8 : 7) {
             await send(bytes)
         } else {
@@ -98,9 +108,15 @@ package actor FakeELM: LinkWire {
         case "ATCAF0": formatting = false
         case "ATAL": long = true
         case "ATCFC0": autoFlow = false
-        case "ATL0", "ATSP6", "ATAT0", "ATR1": break
+        case "ATL0", "ATAT0", "ATAT1", "ATR1", "ATKW0", "ATSW00": break
+        case "ATSP3", "ATSP4", "ATSP5", "ATSP6": bitProtocol = Int(text.suffix(1))!; isAwake = false
+        case "ATPC": isAwake = false
+        case "ATIB96": baud = 9600
+        case "ATIB10": baud = 10400
         default:
-            if text.hasPrefix("ATSH"), let id = number(4) { header = id }
+            if text.hasPrefix("ATSH"), text.count == 10, let bytes = hexBytes(String(text.dropFirst(4))) { kHeader = bytes }
+            else if text.hasPrefix("ATIIA"), let id = number(5) { startAddress = id }
+            else if text.hasPrefix("ATSH"), let id = number(4) { header = id }
             else if text.hasPrefix("ATCRA"), let id = number(5) { filter = id; mask = 0x7FF }
             else if text.hasPrefix("ATCF"), let id = number(4) { filter = id }
             else if text.hasPrefix("ATCM"), let id = number(4) { mask = id }
@@ -112,9 +128,47 @@ package actor FakeELM: LinkWire {
     private func reset() {
         echo = true; spaces = true; headers = false; formatting = true; long = false; autoFlow = true
         header = 0x7DF; filter = 0x7E8; mask = 0x7F8; wait = .milliseconds(200)
+        bitProtocol = 6; baud = 10400; startAddress = 0x33; kHeader = [0xC1, 0x33, 0xF1]; isAwake = false
     }
 
-    private func send(_ bytes: [UInt8]) async {
+    private func wake(slow: Bool) async -> String {
+        guard slow == (bitProtocol != 5), bitProtocol < 6 else { return "?" }
+        let start: KLineStart = bitProtocol == 3 ? .slow9141 : slow ? .slow : .fast
+        try? await nap(.milliseconds(slow ? 2300 : 80))
+        isAwake = await car.wake(slow ? startAddress : UInt32(kHeader[1]), baud: baud, start: start.rawValue)
+        return "BUS INIT: " + (slow ? "..." : "") + (isAwake ? "OK" : "ERROR")
+    }
+    private func sendOnKLine(_ bytes: [UInt8]) async {
+        if !isAwake {
+            let result = await wake(slow: bitProtocol != 5)
+            guard isAwake else { return await say(result + "\r\r>") }
+            await say(result + "\r")
+        }
+        framesSent += 1
+        let start = ContinuousClock.now, from = UInt32(kHeader[1])
+        var heard = "", count = 0
+        for reply in await car.receiveOnKLine(bytes, at: from) where reply.after <= wait {
+            while .now < start + reply.after {
+                if !input.isEmpty { input.removeFirst(); return await say(heard + "STOPPED\r\r>") }
+                try? await nap(.milliseconds(1))
+            }
+            let head: [UInt8] = bitProtocol == 3 ? [0x48, 0x6B, UInt8(from)]
+                : reply.payload.count < 0x40 ? [0x80 | UInt8(reply.payload.count), 0xF1, UInt8(from)] : [0x80, 0xF1, UInt8(from), UInt8(reply.payload.count)]
+            let whole = head + reply.payload
+            let line = (whole + [whole.reduce(0, &+)]).map { String(format: "%02X", $0) }.joined(separator: spaces ? " " : "") + "\r"
+            if model.holdsReplies { heard += line } else { await say(line) }
+            count += 1
+        }
+        let end = ContinuousClock.now + wait
+        while .now < end {
+            if !input.isEmpty { input.removeFirst(); return await say(heard + "STOPPED\r\r>") }
+            try? await nap(.milliseconds(1))
+            if Task.isCancelled { return }
+        }
+        await say(heard + (count == 0 ? "NO DATA\r" : "") + "\r>")
+    }
+
+    private func send(_ bytes: [UInt8], replies: Int = .max) async {
         framesSent += 1
         if let limit = model.restartsAfter, framesSent > limit {
             reset()
@@ -122,15 +176,17 @@ package actor FakeELM: LinkWire {
             return await say("\r\r\(model.banner)\r\r>")
         }
         let data = formatting ? [UInt8(bytes.count)] + bytes : bytes
+        let sent = ContinuousClock.now
         await bus.transmit(header, data + Array(repeating: 0, count: max(0, 8 - data.count)))
-        await listen(for: wait)
+        await listen(for: wait, replies: replies, from: sent)
     }
 
-    /// Frames that arrive while nobody listens are gone, as with a real adapter.
-    private func listen(for wait: Duration?) async {
+    /// Frames that arrive while nobody listens are gone, as with a real adapter. After sending it listens at once,
+    /// however long this Mac takes to get here.
+    private func listen(for wait: Duration?, replies: Int = .max, from start: ContinuousClock.Instant = .now) async {
         var heard = "", count = 0, used = 0
         var deadline = wait.map { ContinuousClock.now + $0 }
-        bus.drop(before: .now - .milliseconds(2))
+        bus.drop(before: start - .milliseconds(2))
         while true {
             while let frame = bus.next(at: .now) {
                 guard frame.id & mask == filter & mask else { continue }
@@ -142,6 +198,7 @@ package actor FakeELM: LinkWire {
                 used += text.count
                 if used > model.buffer { return await say(heard + "BUFFER FULL\r\r>") }
                 if model.holdsReplies { heard += text } else { await say(text) }
+                if count >= replies { return await say(heard + "\r>") }
                 if autoFlow, wait != nil, frame.data[0] >> 4 == 1 { await bus.transmit(header, [0x30, 0, 0, 0, 0, 0, 0, 0]) }
             }
             if !input.isEmpty {
@@ -155,6 +212,29 @@ package actor FakeELM: LinkWire {
             if Task.isCancelled { return }
         }
     }
+}
+
+/// A pretend adapter that moves single CAN frames, such as a J2534 cable.
+package actor FakeCANPort: CANPort {
+    private let bus: CarBus
+    private var pump: Task<Void, Never>?
+    private var output: AsyncStream<CANFrame>.Continuation?
+    package init(car: VirtualCar, block: Int = 0) { bus = CarBus(car, block: block) }
+
+    package func open(bitrate: Int) throws -> (name: String, frames: AsyncStream<CANFrame>) {
+        guard bitrate == 500_000 else { throw LinkError.lost("no traffic at \(bitrate)") }
+        let (stream, continuation) = AsyncStream.makeStream(of: CANFrame.self)
+        output = continuation
+        pump = Task { while !Task.isCancelled { step(); try? await nap(.milliseconds(1)) } }
+        return ("Pretend J2534 cable", stream)
+    }
+    private func step() { while let frame = bus.next(at: .now) { output?.yield(CANFrame(id: frame.id, data: frame.data)) } }
+    package func send(_ frames: [CANFrame]) async throws {
+        guard output != nil else { throw LinkError.lost("unplugged") }
+        for frame in frames { await bus.transmit(frame.id, frame.data) }
+    }
+    package func close() { pump?.cancel(); output?.finish(); output = nil }
+    package func unplug() { close() }
 }
 
 /// The car's side of the CAN bus: takes frames, splits and joins messages as an ECU does.

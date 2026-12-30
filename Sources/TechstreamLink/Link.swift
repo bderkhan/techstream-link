@@ -37,8 +37,19 @@ public protocol LinkDriver: Sendable {
 public enum LinkBus: Hashable, Sendable {
     /// ISO 15765 over CAN. `extendedIDs` means 29-bit identifiers.
     case can(bitrate: Int, extendedIDs: Bool)
-    /// ISO 14230 (KWP2000) or ISO 9141 on the K-line.
-    case kLine(baud: Int)
+    /// ISO 14230 (KWP2000) or ISO 9141 on the K-line. Experimental: never tried on a car, and the data does not
+    /// confirm the start or the header. The baud differs per ECU (`ecu_comm.baud`), so reopen to change it.
+    case kLine(baud: Int, start: KLineStart = .fast)
+}
+
+/// How a K-line connection is woken up, before the first message to each ECU.
+public enum KLineStart: String, Hashable, Sendable, CaseIterable {
+    /// 25 ms low, 25 ms high, then 81 (ISO 14230).
+    case fast
+    /// The ECU's address at 5 baud, then KWP2000 messages.
+    case slow
+    /// The ECU's address at 5 baud, then ISO 9141-2 messages.
+    case slow9141
 }
 
 public struct ECUAddress: Hashable, Sendable {
@@ -116,4 +127,12 @@ public protocol Link: AnyObject, Sendable {
     /// Replaces the previous list. An empty list, `close` or a lost adapter stops it, so an ECU
     /// left alone falls back to normal by its own session timeout.
     func keepAlive(_ ecus: [ECUAddress]) async
+
+    /// The message that stops the test running on this ECU, or nil once it has stopped. `close` sends it first,
+    /// so a test never outlives the connection. `startTest` and `stopTest` take care of this.
+    func stopOnClose(_ stop: [UInt8]?, to ecu: ECUAddress) async
+}
+
+public extension Link {
+    func stopOnClose(_ stop: [UInt8]?, to ecu: ECUAddress) async {}
 }
